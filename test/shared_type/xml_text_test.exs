@@ -437,6 +437,138 @@ defmodule YexXmlTextTest do
     end
   end
 
+  describe "delta read on a dirty scheduler" do
+    setup do
+      doc = Doc.new()
+      f = Doc.get_xml_fragment(doc, "xml")
+      %{doc: doc, xml_fragment: f, xml_text: XmlFragment.push_and_get(f, XmlTextPrelim.from(""))}
+    end
+
+    # A text holding every kind of delta op, padded to `length` with formatted characters.
+    defp mixed_text(doc, text, length) do
+      array =
+        Yex.Map.set_and_get(Doc.get_map(doc, "src"), "a", Yex.ArrayPrelim.from([1, 2, 3, 4]))
+
+      XmlText.insert(text, 0, "plain")
+      XmlText.insert(text, 5, "bold", %{"bold" => true})
+      XmlText.insert_embed(text, 9, %{"image" => "a.png"}, %{"width" => 100})
+      XmlText.insert_embed(text, 10, Yex.MapPrelim.from(%{"k" => "v"}))
+      XmlText.insert_embed(text, 11, Yex.ArrayPrelim.from([1, 2]))
+      XmlText.insert_embed(text, 12, Yex.XmlElementPrelim.new("p", [XmlTextPrelim.from("x")]))
+      XmlText.insert_embed(text, 13, Yex.Array.quote(array, 1, 2))
+      pad = length - XmlText.length(text)
+      XmlText.insert(text, XmlText.length(text), String.duplicate("z", pad), %{"italic" => true})
+      text
+    end
+
+    # call_count tracing is VM-wide: it stays exact while no other async test reads a
+    # delta longer than Yex.Nif.dirty_delta_length/0.
+    defp trace_dirty_calls(fun) do
+      mfa = {Yex.Nif, :xml_text_to_delta_dirty, 2}
+      :erlang.trace_pattern(mfa, true, [:call_count])
+      fun.()
+      {:call_count, count} = :erlang.trace_info(mfa, :call_count)
+      :erlang.trace_pattern(mfa, false, [:call_count])
+      count
+    end
+
+    test "the normal NIF declines above the length limit", %{xml_text: text} do
+      limit = Yex.Nif.dirty_delta_length()
+      XmlText.insert(text, 0, "abc")
+
+      assert :dirty == Yex.Nif.xml_text_to_delta(text, nil, 0)
+      assert [%{insert: "abc"}] == Yex.Nif.xml_text_to_delta(text, nil, nil)
+
+      XmlText.insert(text, 3, String.duplicate("x", limit - 3))
+      assert [%{insert: _}] = Yex.Nif.xml_text_to_delta(text, nil, limit)
+      assert 0 == trace_dirty_calls(fn -> XmlText.to_delta(text) end)
+
+      XmlText.insert(text, limit, "y")
+      assert :dirty == Yex.Nif.xml_text_to_delta(text, nil, limit)
+      assert [%{insert: _}] = Yex.Nif.xml_text_to_delta(text, nil, nil)
+      assert 1 == trace_dirty_calls(fn -> XmlText.to_delta(text) end)
+    end
+
+    test "both NIFs and to_delta/1 give the same delta", %{doc: doc, xml_text: text} do
+      limit = Yex.Nif.dirty_delta_length()
+      mixed_text(doc, text, limit + 1)
+      expected = Yex.Nif.xml_text_to_delta(text, nil, nil)
+
+      assert [
+               "plain",
+               "bold",
+               %{"image" => "a.png"},
+               %Yex.Map{},
+               %Yex.Array{},
+               %Yex.XmlElement{},
+               %Yex.WeakLink{},
+               _
+             ] = Enum.map(expected, & &1.insert)
+
+      assert :dirty == Yex.Nif.xml_text_to_delta(text, nil, limit)
+      assert expected == Yex.Nif.xml_text_to_delta_dirty(text, nil)
+      assert expected == XmlText.to_delta(text)
+    end
+
+    test "above the limit joins an open transaction", %{doc: doc, xml_text: text} do
+      long = String.duplicate("x", Yex.Nif.dirty_delta_length() + 1)
+
+      Doc.transaction(doc, fn ->
+        XmlText.insert(text, 0, long)
+        assert [%{insert: ^long}] = XmlText.to_delta(text)
+      end)
+    end
+
+    test "above the limit from a process other than the worker", %{xml_text: text} do
+      long = String.duplicate("x", Yex.Nif.dirty_delta_length() + 1)
+      XmlText.insert(text, 0, long)
+
+      task = Task.async(fn -> XmlText.to_delta(text) end)
+      assert_receive {:"$gen_call", from, {Yex.Doc, :run, fun}}, 1000
+      GenServer.reply(from, fun.())
+      assert [%{insert: ^long}] = Task.await(task, 1000)
+    end
+
+    test "on a deleted text raises the same error above the limit as below it",
+         %{xml_fragment: f, xml_text: short} do
+      XmlText.insert(short, 0, "x")
+      long = String.duplicate("x", Yex.Nif.dirty_delta_length() + 1)
+      long = XmlFragment.push_and_get(f, XmlTextPrelim.from(long))
+      XmlFragment.delete(f, 0, 2)
+
+      for text <- [short, long] do
+        assert_raise Yex.DeletedSharedTypeError, "XmlText has been deleted", fn ->
+          XmlText.to_delta(text)
+        end
+      end
+
+      assert_raise Yex.DeletedSharedTypeError, "XmlText has been deleted", fn ->
+        Yex.Nif.xml_text_to_delta_dirty(long, nil)
+      end
+    end
+
+    # The dirty schedulers' stacks are a fraction of a normal one; see map_test.exs.
+    test "converts an embed nested 127 levels on the dirty twin", %{xml_text: text} do
+      nested = Enum.reduce(1..63, ["leaf"], fn _, acc -> %{"k" => [acc]} end)
+      XmlText.insert_embed(text, 0, nested)
+
+      assert [%{insert: ^nested}] = Yex.Nif.xml_text_to_delta_dirty(text, nil)
+    end
+
+    test "as_prelim copies a text above the limit with a map embed", %{xml_text: text} do
+      limit = Yex.Nif.dirty_delta_length()
+      XmlText.insert(text, 0, String.duplicate("x", limit))
+      XmlText.insert_embed(text, limit, Yex.MapPrelim.from(%{"k" => "v"}))
+
+      other = Doc.new()
+      copy = XmlFragment.push_and_get(Doc.get_xml_fragment(other, "xml"), XmlText.as_prelim(text))
+
+      assert [%{insert: x}, %{insert: %Yex.Map{} = map}] = XmlText.to_delta(copy)
+      assert String.length(x) == limit
+      assert %{"k" => "v"} == Yex.Map.to_map(map)
+    end
+  end
+
   describe "quote" do
     setup do
       d1 = Doc.with_options(%Doc.Options{client_id: 1})

@@ -46,6 +46,16 @@ defmodule Yex.Nif do
   # normal-scheduler median passes 1 ms (4_000).
   def dirty_xml_children(), do: 2_048
 
+  # The text delta readers (Yex.Text.to_delta/1, Yex.XmlText.to_delta/1) return :dirty
+  # without reading above this text length; callers then use the DirtyCpu twin. The largest
+  # power of two below the smallest length whose normal-scheduler median passes 1 ms, with
+  # every unit a Yex.Map embed (1_500: 1.16 ms; 1_024 reads in 0.80 ms). A run of characters
+  # with alternating formatting costs about the same per unit. See
+  # benchmark/dirty_text_delta.exs. Like dirty_xml_children/0, the length counts visible
+  # content only, so a text with many deleted items reads on a normal scheduler however
+  # long the walk over its tombstones takes.
+  def dirty_delta_length(), do: 1_024
+
   # map_clear deletes every entry and nested item, and its auto-commit builds one
   # observer event entry per removed key, so it also costs what the document costs. Its
   # normal NIF returns :dirty above this many doc items. With observe and observe_deep
@@ -127,7 +137,8 @@ defmodule Yex.Nif do
   def text_apply_delta(_text, _cur_txn, _delta),
     do: :erlang.nif_error(:nif_not_loaded)
 
-  def text_to_delta(_text, _cur_txn), do: :erlang.nif_error(:nif_not_loaded)
+  def text_to_delta(_text, _cur_txn, _length_limit), do: :erlang.nif_error(:nif_not_loaded)
+  def text_to_delta_dirty(_text, _cur_txn), do: :erlang.nif_error(:nif_not_loaded)
 
   def text_to_delta_with_snapshots(_text, _cur_txn, _snapshot, _prev_snapshot),
     do: :erlang.nif_error(:nif_not_loaded)
@@ -276,7 +287,11 @@ defmodule Yex.Nif do
 
   def xml_text_next_sibling(_xml_text, _cur_txn), do: :erlang.nif_error(:nif_not_loaded)
   def xml_text_prev_sibling(_xml_text, _cur_txn), do: :erlang.nif_error(:nif_not_loaded)
-  def xml_text_to_delta(_xml_text, _cur_txn), do: :erlang.nif_error(:nif_not_loaded)
+
+  def xml_text_to_delta(_xml_text, _cur_txn, _length_limit),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  def xml_text_to_delta_dirty(_xml_text, _cur_txn), do: :erlang.nif_error(:nif_not_loaded)
 
   def xml_text_to_delta_with_snapshots(_xml_text, _cur_txn, _snapshot, _prev_snapshot),
     do: :erlang.nif_error(:nif_not_loaded)

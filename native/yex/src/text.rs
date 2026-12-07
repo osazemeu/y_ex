@@ -195,20 +195,43 @@ fn text_length(
     })
 }
 
-#[rustler::nif]
-fn text_to_delta(
-    env: Env<'_>,
+fn text_to_delta_impl<'a>(
+    env: Env<'a>,
     text: NifText,
     current_transaction: Option<ResourceArc<TransactionResource>>,
-) -> NifResult<rustler::Term<'_>> {
+    length_limit: Option<u32>,
+) -> NifResult<Term<'a>> {
     let diff = text.readonly(
         current_transaction,
-        |txn| -> Result<Vec<Diff<YChange>>, rustler::Error> {
+        |txn| -> Result<Option<Vec<Diff<YChange>>>, rustler::Error> {
             let text = text.get_ref(txn)?;
-            Ok(text.diff(txn, YChange::identity))
+            if length_limit.is_some_and(|limit| text.len(txn) > limit) {
+                return Ok(None);
+            }
+            Ok(Some(text.diff(txn, YChange::identity)))
         },
     )?;
-    encode_diffs(diff, &text.doc, env)
+    encode_diffs_or_dirty(diff, &text.doc, env)
+}
+
+/// Returns `:dirty` without reading when the text is longer than `length_limit`.
+#[rustler::nif]
+fn text_to_delta<'a>(
+    env: Env<'a>,
+    text: NifText,
+    current_transaction: Option<ResourceArc<TransactionResource>>,
+    length_limit: Option<u32>,
+) -> NifResult<Term<'a>> {
+    text_to_delta_impl(env, text, current_transaction, length_limit)
+}
+
+#[rustler::nif(schedule = "DirtyCpu")]
+fn text_to_delta_dirty<'a>(
+    env: Env<'a>,
+    text: NifText,
+    current_transaction: Option<ResourceArc<TransactionResource>>,
+) -> NifResult<Term<'a>> {
+    text_to_delta_impl(env, text, current_transaction, None)
 }
 
 /// Text delta covering everything visible at `hi` or `lo`, with `ychange` marking strings
@@ -301,6 +324,18 @@ pub fn encode_diffs<'a>(
         .map(|diff| encode_diff(diff, doc, env))
         .collect::<Result<Vec<Term<'a>>, rustler::Error>>()?;
     Ok(deltas.encode(env))
+}
+/// Encodes a delta read by a size-checked reader, or `:dirty` when it declined to read.
+/// The terms are built after the read transaction is released.
+pub fn encode_diffs_or_dirty<'a>(
+    diff: Option<Vec<Diff<YChange>>>,
+    doc: &NifDoc,
+    env: Env<'a>,
+) -> NifResult<Term<'a>> {
+    match diff {
+        Some(diff) => encode_diffs(diff, doc, env),
+        None => Ok(atoms::dirty().encode(env)),
+    }
 }
 pub fn encode_diff<'a>(diff: &Diff<YChange>, doc: &NifDoc, env: Env<'a>) -> NifResult<Term<'a>> {
     let insert = NifYOut::from_native(diff.insert.clone(), doc).encode(env);

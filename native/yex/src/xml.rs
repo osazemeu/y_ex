@@ -10,7 +10,7 @@ use crate::{
     doc::{NifDoc, SnapshotRef},
     event::{NifSharedTypeDeepObservable, NifSharedTypeObservable, NifXmlEvent, NifXmlTextEvent},
     shared_type::{NifSharedType, SharedTypeId},
-    text::{diff_between_snapshots, encode_diffs},
+    text::{diff_between_snapshots, encode_diffs, encode_diffs_or_dirty},
     transaction::{ReadTransaction, TransactionResource},
     utils::{capped_index_and_length, normalize_index, normalize_index_for_insert},
     wrap::NifMapPairs,
@@ -870,17 +870,40 @@ fn xml_text_prev_sibling(
     })
 }
 
-#[rustler::nif]
-fn xml_text_to_delta(
-    env: Env<'_>,
+fn xml_text_to_delta_impl<'a>(
+    env: Env<'a>,
     xml: NifXmlText,
     current_transaction: Option<ResourceArc<TransactionResource>>,
-) -> NifResult<rustler::Term<'_>> {
+    length_limit: Option<u32>,
+) -> NifResult<Term<'a>> {
     let diff = xml.readonly(current_transaction, |txn| -> Result<_, rustler::Error> {
         let xml = xml.get_ref(txn)?;
-        Ok(xml.diff(txn, YChange::identity))
+        if length_limit.is_some_and(|limit| xml.len(txn) > limit) {
+            return Ok(None);
+        }
+        Ok(Some(xml.diff(txn, YChange::identity)))
     })?;
-    encode_diffs(diff, xml.doc(), env)
+    encode_diffs_or_dirty(diff, xml.doc(), env)
+}
+
+/// Returns `:dirty` without reading when the text is longer than `length_limit`.
+#[rustler::nif]
+fn xml_text_to_delta<'a>(
+    env: Env<'a>,
+    xml: NifXmlText,
+    current_transaction: Option<ResourceArc<TransactionResource>>,
+    length_limit: Option<u32>,
+) -> NifResult<Term<'a>> {
+    xml_text_to_delta_impl(env, xml, current_transaction, length_limit)
+}
+
+#[rustler::nif(schedule = "DirtyCpu")]
+fn xml_text_to_delta_dirty<'a>(
+    env: Env<'a>,
+    xml: NifXmlText,
+    current_transaction: Option<ResourceArc<TransactionResource>>,
+) -> NifResult<Term<'a>> {
+    xml_text_to_delta_impl(env, xml, current_transaction, None)
 }
 
 /// `Yex.XmlText.to_delta/3`: the text delta between two snapshots. Walks the whole text,

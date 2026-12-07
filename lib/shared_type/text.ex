@@ -243,8 +243,16 @@ defmodule Yex.Text do
   @spec to_delta(t) :: delta()
   def to_delta(%__MODULE__{doc: doc} = text) do
     Doc.run_in_worker_process(doc,
-      do: Yex.Nif.text_to_delta(text, cur_txn(text))
+      do: delta(text, cur_txn(text))
     )
+  end
+
+  # Reads the delta in the worker process, on the DirtyCpu twin above the length limit.
+  defp delta(text, txn) do
+    case Yex.Nif.text_to_delta(text, txn, Yex.Nif.dirty_delta_length()) do
+      :dirty -> Yex.Nif.text_to_delta_dirty(text, txn)
+      delta -> delta
+    end
   end
 
   @doc """

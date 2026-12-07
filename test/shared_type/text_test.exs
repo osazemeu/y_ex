@@ -708,6 +708,133 @@ defmodule Yex.TextTest do
     end
   end
 
+  describe "delta read on a dirty scheduler" do
+    # A text holding every kind of delta op, padded to `length` with formatted characters.
+    defp mixed_text(doc, text, length) do
+      array =
+        Yex.Map.set_and_get(Doc.get_map(doc, "src"), "a", Yex.ArrayPrelim.from([1, 2, 3, 4]))
+
+      Text.insert(text, 0, "plain")
+      Text.insert(text, 5, "bold", %{"bold" => true})
+      Text.insert_embed(text, 9, %{"image" => "a.png"}, %{"width" => 100})
+      Text.insert_embed(text, 10, Yex.MapPrelim.from(%{"k" => "v"}))
+      Text.insert_embed(text, 11, Yex.ArrayPrelim.from([1, 2]))
+      Text.insert_embed(text, 12, Yex.XmlElementPrelim.new("p", [Yex.XmlTextPrelim.from("x")]))
+      Text.insert_embed(text, 13, Yex.Array.quote(array, 1, 2))
+      pad = length - Text.length(text)
+      Text.insert(text, Text.length(text), String.duplicate("z", pad), %{"italic" => true})
+      text
+    end
+
+    # call_count tracing is VM-wide: it stays exact while no other async test reads a
+    # delta longer than Yex.Nif.dirty_delta_length/0.
+    defp trace_dirty_calls(fun) do
+      mfa = {Yex.Nif, :text_to_delta_dirty, 2}
+      :erlang.trace_pattern(mfa, true, [:call_count])
+      fun.()
+      {:call_count, count} = :erlang.trace_info(mfa, :call_count)
+      :erlang.trace_pattern(mfa, false, [:call_count])
+      count
+    end
+
+    test "the normal NIF declines above the length limit", %{text: text} do
+      limit = Yex.Nif.dirty_delta_length()
+      Text.insert(text, 0, "abc")
+
+      assert :dirty == Yex.Nif.text_to_delta(text, nil, 0)
+      assert [%{insert: "abc"}] == Yex.Nif.text_to_delta(text, nil, nil)
+
+      Text.insert(text, 3, String.duplicate("x", limit - 3))
+      assert [%{insert: _}] = Yex.Nif.text_to_delta(text, nil, limit)
+      assert 0 == trace_dirty_calls(fn -> Text.to_delta(text) end)
+
+      Text.insert(text, limit, "y")
+      assert :dirty == Yex.Nif.text_to_delta(text, nil, limit)
+      assert [%{insert: _}] = Yex.Nif.text_to_delta(text, nil, nil)
+      assert 1 == trace_dirty_calls(fn -> Text.to_delta(text) end)
+    end
+
+    test "both NIFs and to_delta/1 give the same delta", %{doc: doc, text: text} do
+      limit = Yex.Nif.dirty_delta_length()
+      mixed_text(doc, text, limit + 1)
+      expected = Yex.Nif.text_to_delta(text, nil, nil)
+
+      assert [
+               "plain",
+               "bold",
+               %{"image" => "a.png"},
+               %Yex.Map{},
+               %Yex.Array{},
+               %Yex.XmlElement{},
+               %Yex.WeakLink{},
+               _
+             ] = Enum.map(expected, & &1.insert)
+
+      assert :dirty == Yex.Nif.text_to_delta(text, nil, limit)
+      assert expected == Yex.Nif.text_to_delta_dirty(text, nil)
+      assert expected == Text.to_delta(text)
+    end
+
+    test "above the limit joins an open transaction", %{doc: doc, text: text} do
+      long = String.duplicate("x", Yex.Nif.dirty_delta_length() + 1)
+
+      Doc.transaction(doc, fn ->
+        Text.insert(text, 0, long)
+        assert [%{insert: ^long}] = Text.to_delta(text)
+      end)
+    end
+
+    test "above the limit from a process other than the worker", %{text: text} do
+      long = String.duplicate("x", Yex.Nif.dirty_delta_length() + 1)
+      Text.insert(text, 0, long)
+
+      task = Task.async(fn -> Text.to_delta(text) end)
+      assert_receive {:"$gen_call", from, {Yex.Doc, :run, fun}}, 1000
+      GenServer.reply(from, fun.())
+      assert [%{insert: ^long}] = Task.await(task, 1000)
+    end
+
+    test "on a deleted text raises the same error above the limit as below it", %{doc: doc} do
+      map = Doc.get_map(doc, "map")
+      long = String.duplicate("x", Yex.Nif.dirty_delta_length() + 1)
+      short = Yex.Map.set_and_get(map, "short", Yex.TextPrelim.from("x"))
+      long = Yex.Map.set_and_get(map, "long", Yex.TextPrelim.from(long))
+      Yex.Map.delete(map, "short")
+      Yex.Map.delete(map, "long")
+
+      for text <- [short, long] do
+        assert_raise Yex.DeletedSharedTypeError, "Text has been deleted", fn ->
+          Text.to_delta(text)
+        end
+      end
+
+      assert_raise Yex.DeletedSharedTypeError, "Text has been deleted", fn ->
+        Yex.Nif.text_to_delta_dirty(long, nil)
+      end
+    end
+
+    # The dirty schedulers' stacks are a fraction of a normal one; see map_test.exs.
+    test "converts an embed nested 127 levels on the dirty twin", %{text: text} do
+      nested = Enum.reduce(1..63, ["leaf"], fn _, acc -> %{"k" => [acc]} end)
+      Text.insert_embed(text, 0, nested)
+
+      assert [%{insert: ^nested}] = Yex.Nif.text_to_delta_dirty(text, nil)
+    end
+
+    test "as_prelim copies a text above the limit with a map embed", %{text: text} do
+      limit = Yex.Nif.dirty_delta_length()
+      Text.insert(text, 0, String.duplicate("x", limit))
+      Text.insert_embed(text, limit, Yex.MapPrelim.from(%{"k" => "v"}))
+
+      other = Doc.new()
+      copy = Yex.Map.set_and_get(Doc.get_map(other, "map"), "copy", Text.as_prelim(text))
+
+      assert [%{insert: x}, %{insert: %Yex.Map{} = map}] = Text.to_delta(copy)
+      assert String.length(x) == limit
+      assert %{"k" => "v"} == Yex.Map.to_map(map)
+    end
+  end
+
   defmodule CountingWorker do
     use GenServer
 
