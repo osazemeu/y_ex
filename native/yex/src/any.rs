@@ -36,7 +36,10 @@ pub(crate) fn encode<'a>(env: Env<'a>, any: &Any) -> Term<'a> {
         Any::Null => types::atom::nil().to_term(env),
         Any::Undefined => types::atom::undefined().to_term(env),
         Any::Bool(b) => b.encode(env),
-        Any::Number(Number::Float(f)) => f.encode(env),
+        // `enif_make_double` cannot make a non-finite float: the call raises, and in a message
+        // sent from an observer the invalid term aborts the VM. `null` is what JSON gives one.
+        Any::Number(Number::Float(f)) if f.is_finite() => f.encode(env),
+        Any::Number(Number::Float(_)) => types::atom::nil().to_term(env),
         // Integers within the safe range are exposed as floats, matching how Yjs treats numbers.
         Any::Number(Number::Int(n))
             if (Number::I64_MIN_SAFE_INTEGER..=Number::I64_MAX_SAFE_INTEGER).contains(n) =>
