@@ -2,7 +2,7 @@ defmodule Yex.Pure.Txn do
   @moduledoc false
   import Yex.Pure.Item
   @compile {:inline, normalized: 1, collect: 2, wanted?: 3, merge_new: 5}
-  alias Yex.Pure.{Store, Update, Events}
+  alias Yex.Pure.{Store, Update, UpdateV2, Events}
 
   def begin(%Store{} = s, origin, ref) do
     %{
@@ -66,7 +66,7 @@ defmodule Yex.Pure.Txn do
     # update messages, after gc and merge: what this transaction removed again
     # goes out as deleted content
     update =
-      if changed? and (want_update or wanted?(kinds, :update_v1, :update_v2)),
+      if changed? and (want_update or is_map_key(kinds, :update_v1)),
         do: Update.encode_txn_update(s, t.before_state, ds, t.touched)
 
     s = %{s | txn: nil}
@@ -121,10 +121,12 @@ defmodule Yex.Pure.Txn do
       }
     end
 
+    update_v2 = fn -> UpdateV2.encode_txn_update(s, t.before_state, t.ds, t.touched) end
+
     s
     |> notify_if(kinds, :transaction_cleanup, cleanup, t.origin)
     |> notify_if(kinds, :update_v1, fn -> update end, t.origin)
-    |> notify_if(kinds, :update_v2, fn -> Yex.Pure.UpdateV2.from_v1(update) end, t.origin)
+    |> notify_if(kinds, :update_v2, update_v2, t.origin)
   end
 
   # whether a type that holds formats changed (yrs: `has_formatting` of a changed type)

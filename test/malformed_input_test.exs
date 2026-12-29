@@ -132,7 +132,7 @@ defmodule Yex.MalformedInputTest do
         end
 
       v1 = IO.iodata_to_binary([1, Yex.Pure.Lib0.var_uint(n), 1, 0, structs, 0])
-      v2 = Yex.Pure.UpdateV2.from_v1(v1)
+      {:ok, v2} = Yex.LocalDoc.Update.to_v2(v1)
       assert byte_size(v2) < 100
 
       doc = new_doc()

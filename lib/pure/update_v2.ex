@@ -2,8 +2,9 @@ defmodule Yex.Pure.UpdateV2 do
   @moduledoc false
   # Yjs update format v2 (UpdateEncoderV2 / UpdateDecoderV2 with the lib0 column encoders).
   #
-  # `decode/1` reads the columns into the struct maps `Yex.Pure.Update.decode/1` returns,
-  # `from_v1/1` converts a v1 update.
+  # `decode/1` reads the columns into the struct maps `Yex.Pure.Update.decode/1` returns.
+  # A document is written from its store, not by way of v1, which has JSON in an embed and a
+  # format: that has no NaN, undefined or bytes.
 
   import Bitwise
   import Yex.Pure.Item
@@ -183,30 +184,26 @@ defmodule Yex.Pure.UpdateV2 do
   defp left_id(e, {c, k}), do: e |> push(:client, c) |> push(:left, k)
   defp right_id(e, {c, k}), do: e |> push(:client, c) |> push(:right, k)
 
-  @doc "Converts a v1 update to v2."
-  def from_v1(v1) when is_binary(v1) do
-    {clients, ds, _rest} = Update.decode_exact(v1)
-    encode_decoded(clients, ds)
-  end
-
   @doc "Encodes the structs newer than `remote_sv` plus the delete set, straight from the store."
-  def encode_state_as_update(%Store{pending: nil, pending_ds: nil} = s, remote_sv) do
-    specs = Update.client_specs(s, remote_sv)
+  def encode_state_as_update(%Store{pending: nil, pending_ds: nil} = s, remote_sv),
+    do: encode_specs(s, Update.client_specs(s, remote_sv), {:encoded, store_ds(s)})
 
-    clients =
-      for {c, clock} <- specs, into: %{} do
-        # entries are written as they come (see write_struct/2), without an extra pass
-        structs = Store.client_entries_from(s, c, clock)
-
-        {c, structs}
-      end
-
-    encode_decoded(clients, {:encoded, store_ds(s)}, true)
+  # with something waiting for missing structs
+  def encode_state_as_update(%Store{} = s, remote_sv) do
+    {structs, ds} = Update.with_waiting(s, remote_sv)
+    encode_decoded(structs, ds)
   end
 
-  # with something waiting for missing structs (see Update.encode_state_as_update/2)
-  def encode_state_as_update(%Store{} = s, remote_sv),
-    do: s |> Update.encode_state_as_update(remote_sv) |> from_v1()
+  @doc "Update produced by a transaction, see Update.encode_txn_update/4."
+  def encode_txn_update(s, before_state, ds, touched),
+    do: encode_specs(s, Update.txn_specs(s, before_state, touched), ds)
+
+  # entries are written as they come (see write_struct/2), without an extra pass
+  defp encode_specs(s, specs, ds) do
+    specs
+    |> Map.new(fn {c, clock} -> {c, Store.client_entries_from(s, c, clock)} end)
+    |> encode_decoded(ds, true)
+  end
 
   # The store's delete set in one pass over it (see Store.reduce_ds/3).
   defp store_ds(s) do
@@ -218,34 +215,6 @@ defmodule Yex.Pure.UpdateV2 do
     Enum.reduce(entries, Update.put_uint(<<>>, length(entries)), fn {c, n, {bin, _}}, acc ->
       <<acc |> Update.put_uint(c) |> Update.put_uint(n)::binary, bin::binary>>
     end)
-  end
-
-  defp item_struct(itm(content: {:gc}, id: {c, k}, len: len), off),
-    do: %{kind: :gc, id: {c, k + off}, len: len - off}
-
-  defp item_struct(it, 0) do
-    %{
-      kind: :item,
-      id: itm(it, :id),
-      len: itm(it, :len),
-      origin: itm(it, :origin),
-      right_origin: itm(it, :right_origin),
-      parent: itm(it, :parent),
-      parent_sub: itm(it, :parent_sub),
-      content: itm(it, :content)
-    }
-  end
-
-  defp item_struct(itm(id: {c, k}) = it, off) do
-    content = Content.tail(itm(it, :content), off, itm(it, :len))
-
-    %{
-      item_struct(it, 0)
-      | id: {c, k + off},
-        len: itm(it, :len) - off,
-        origin: {c, k + off - 1},
-        content: content
-    }
   end
 
   def encode_decoded(clients, ds, sorted \\ false) do
@@ -281,7 +250,7 @@ defmodule Yex.Pure.UpdateV2 do
 
   # store entries and items are written as they are, without building a struct map
   defp write_struct(e, {it, 0}), do: write_struct(e, it)
-  defp write_struct(e, {it, off}), do: write_struct(e, item_struct(it, off))
+  defp write_struct(e, {it, off}), do: write_struct(e, Update.item_struct(it, off))
 
   defp write_struct(e, itm(content: {:gc}, len: len)), do: e |> push(:info, 0) |> push(:len, len)
 

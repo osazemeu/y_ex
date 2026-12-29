@@ -3,7 +3,8 @@ defmodule Yex.Pure.Snapshot do
   # Snapshots ({state vector, delete set}) in the yjs byte formats, and the store
   # operations that read a document through one.
 
-  alias Yex.Pure.{Lib0, Store, Update}
+  import Yex.Pure.Item
+  alias Yex.Pure.{Lib0, Store, Update, UpdateV2}
 
   def take(%Store{} = s), do: {s.sv, Store.ds_from_store(s)}
 
@@ -116,7 +117,31 @@ defmodule Yex.Pure.Snapshot do
   end
 
   @doc "yjs encodeStateFromSnapshot (v1). Returns the update bytes."
-  def encode_state_v1(%Store{} = s, {sv, ds}) do
+  def encode_state_v1(%Store{} = s, {_sv, ds} = snapshot) do
+    clients = structs_at(s, snapshot)
+
+    structs =
+      Enum.map(clients, fn {c, items} ->
+        [
+          Lib0.var_uint(length(items)),
+          Lib0.var_uint(c),
+          Lib0.var_uint(first_clock(items)),
+          Enum.map(items, &Update.write_item(s, &1, 0))
+        ]
+      end)
+
+    IO.iodata_to_binary([Lib0.var_uint(length(clients)), structs, Update.encode_ds(ds)])
+  end
+
+  @doc "Like encode_state_v1/2, in v2."
+  def encode_state_v2(%Store{} = s, {_sv, ds} = snapshot),
+    do: s |> structs_at(snapshot) |> Map.new() |> UpdateV2.encode_decoded(ds, true)
+
+  defp first_clock([itm(id: {_, k}) | _]), do: k
+  defp first_clock([]), do: 0
+
+  # The items of each client up to the snapshot, the highest client first.
+  defp structs_at(s, {sv, _ds}) do
     s = %{s | txn: nil}
 
     clients =
@@ -132,24 +157,9 @@ defmodule Yex.Pure.Snapshot do
         end
       end)
 
-    structs =
-      Enum.map(clients, fn {c, k} ->
-        ids = Store.client_structs(s, c) |> Enum.take_while(fn {_, ck} -> ck < k end)
-
-        first =
-          case ids do
-            [{_, fk} | _] -> fk
-            [] -> 0
-          end
-
-        [
-          Lib0.var_uint(length(ids)),
-          Lib0.var_uint(c),
-          Lib0.var_uint(first),
-          Enum.map(ids, fn id -> Update.write_item(s, Store.item(s, id), 0) end)
-        ]
-      end)
-
-    IO.iodata_to_binary([Lib0.var_uint(length(clients)), structs, Update.encode_ds(ds)])
+    Enum.map(clients, fn {c, k} ->
+      ids = s |> Store.client_structs(c) |> Enum.take_while(fn {_, ck} -> ck < k end)
+      {c, Enum.map(ids, &Store.item(s, &1))}
+    end)
   end
 end

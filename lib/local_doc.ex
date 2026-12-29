@@ -500,7 +500,7 @@ defmodule Yex.LocalDoc do
         {:ok, Snapshot.encode_state_v1(s, snapshot)}
 
       true ->
-        {:ok, UpdateV2.from_v1(Snapshot.encode_state_v1(s, snapshot))}
+        {:ok, Snapshot.encode_state_v2(s, snapshot)}
     end
   end
 

@@ -295,13 +295,61 @@ defmodule Yex.Pure.Update do
   end
 
   def encode_state_as_update(%Store{} = s, remote_sv) do
-    known = encode_state_as_update(%{s | pending: nil, pending_ds: nil}, remote_sv)
-    {structs, ds, _} = decode(known)
+    {structs, ds} = with_waiting(s, remote_sv)
+    encode_decoded(structs, ds)
+  end
+
+  @doc """
+  The structs newer than `remote_sv` and the delete set, decoded, together with what waits
+  for missing structs.
+  """
+  def with_waiting(s, remote_sv) do
+    known =
+      Map.new(client_specs(s, remote_sv), fn {c, clock} ->
+        {c, s |> Store.client_entries_from(c, clock) |> Enum.map(&known_struct/1)}
+      end)
+
     # (a waiting struct can also cover clocks that the document has: those stay as they are)
     held = Map.merge(s.sv, remote_sv, fn _, a, b -> max(a, b) end)
     waiting = structs_after(s.pending || %{}, held)
-    {structs, ds} = merge_decoded([{structs, ds}, {waiting, s.pending_ds || %{}}])
-    encode_decoded(structs, ds)
+    merge_decoded([{known, Store.ds_from_store(s)}, {waiting, s.pending_ds || %{}}])
+  end
+
+  # Yjs merges decoded updates here, and one has no key where an origin tells the parent.
+  defp known_struct({it, off}) do
+    case item_struct(it, off) do
+      %{origin: o, right_origin: ro} = st when o != nil or ro != nil -> %{st | parent_sub: nil}
+      st -> st
+    end
+  end
+
+  @doc "A stored item from `off` on, as a decoded struct."
+  def item_struct(itm(content: {:gc}, id: {c, k}, len: len), off),
+    do: %{kind: :gc, id: {c, k + off}, len: len - off}
+
+  def item_struct(it, 0) do
+    %{
+      kind: :item,
+      id: itm(it, :id),
+      len: itm(it, :len),
+      origin: itm(it, :origin),
+      right_origin: itm(it, :right_origin),
+      parent: itm(it, :parent),
+      parent_sub: itm(it, :parent_sub),
+      content: itm(it, :content)
+    }
+  end
+
+  def item_struct(itm(id: {c, k}) = it, off) do
+    content = Content.tail(itm(it, :content), off, itm(it, :len))
+
+    %{
+      item_struct(it, 0)
+      | id: {c, k + off},
+        len: itm(it, :len) - off,
+        origin: {c, k + off - 1},
+        content: content
+    }
   end
 
   @doc "Appends the store's delete set (v1) to `acc`, in one pass over it."
@@ -483,23 +531,21 @@ defmodule Yex.Pure.Update do
   def write_id({c, k}), do: [Lib0.var_uint(c), Lib0.var_uint(k)]
 
   @doc "Update produced by a transaction."
-  def encode_txn_update(s, before_state, ds, touched \\ nil)
+  def encode_txn_update(s, before_state, ds, touched \\ nil),
+    do: IO.iodata_to_binary([encode_specs(s, txn_specs(s, before_state, touched)), encode_ds(ds)])
 
-  def encode_txn_update(s, before_state, ds, nil),
-    do: IO.iodata_to_binary([encode_structs(s, before_state), encode_ds(ds)])
+  @doc "The clients a transaction added structs of, as client_specs/2."
+  def txn_specs(s, before_state, nil), do: client_specs(s, before_state)
 
   # only the clients the transaction touched can have structs past `before_state`: a server
   # document holds many clients, and a keystroke touches one
-  def encode_txn_update(s, before_state, ds, touched) do
+  def txn_specs(s, before_state, touched) do
     changed =
       for {c, _} <- touched, newer?(before_state, c, Store.get_state(s, c)), do: c
 
-    specs =
-      changed
-      |> Enum.sort(:desc)
-      |> Enum.map(fn c -> {c, Map.get(before_state, c, 0)} end)
-
-    IO.iodata_to_binary([encode_specs(s, specs), encode_ds(ds)])
+    changed
+    |> Enum.sort(:desc)
+    |> Enum.map(fn c -> {c, Map.get(before_state, c, 0)} end)
   end
 
   # Encodes decoded (not integrated) structs, e.g. pending ones.
